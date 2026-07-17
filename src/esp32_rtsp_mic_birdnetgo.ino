@@ -11,7 +11,6 @@
 #include <time.h>
 #include <errno.h>
 #include <lwip/sockets.h>
-#include <esp32-hal-rgb-led.h>
 #include "PdmProbeResult.h"
 #include "WebUI.h"
 
@@ -70,7 +69,7 @@ static inline void crossCoreMemoryBarrier() {
 }
 
 // ================== SETTINGS (ESP32 RTSP Mic for BirdNET-Go) ==================
-#define FW_VERSION "4.1.0"
+#define FW_VERSION "4.1.0-dfr1154"
 // Expose FW version as a global C string for WebUI/API
 const char* FW_VERSION_STR = FW_VERSION;
 static const uint16_t OTA_PORT = 3232;
@@ -80,11 +79,11 @@ static const char LOG_TIMEZONE_POSIX[] = "UTC0";
 static const char LOG_TIMEZONE_LABEL[] = "UTC";
 
 // -- DEFAULT PARAMETERS (configurable via Web UI / API)
-#define DEFAULT_SAMPLE_RATE 48000  // Unit Mini PDM / BirdNET-Go preferred rate
+#define DEFAULT_SAMPLE_RATE 48000  // DFR1154 PDM / BirdNET-Go preferred rate
 #define DEFAULT_GAIN_FACTOR 1.0f
 #define DEFAULT_BUFFER_SIZE 1024   // 21ms @ 48kHz / 64ms @ 16kHz - keeps WiFi headroom
 #define DEFAULT_WIFI_TX_DBM 19.5f  // Default WiFi TX power in dBm
-#define DEFAULT_NETWORK_HOSTNAME "atoms3mic"
+#define DEFAULT_NETWORK_HOSTNAME "dfr1154mic"
 static const uint32_t SUPPORTED_PDM_SAMPLE_RATES[] = {16000, 24000, 32000, 48000};
 // High-pass filter defaults. V4's settled PDM feed carries low-frequency/DC
 // wander, so keep HPF on and let AGC/noise suppression stay opt-in.
@@ -98,11 +97,11 @@ static const uint32_t SUPPORTED_PDM_SAMPLE_RATES[] = {16000, 24000, 32000, 48000
 #define OVERHEAT_MAX_LIMIT_C 95
 #define OVERHEAT_LIMIT_STEP_C 5
 
-// -- Pins (AtomS3 Lite + Unit Mini PDM)
-// M5's reference wiring for the PDM Unit is CLK=G1 and DATA=G2.
-#define I2S_CLK_PIN      1  // PDM CLK (G1)
-#define I2S_DATA_IN_PIN  2  // PDM DATA (G2)
-#define WS2812_LED_PIN  35  // AtomS3 Lite built-in RGB LED
+// -- Pins (DFRobot DFR1154)
+// Verified against DFRobot's official Recording & Playback example.
+#define I2S_CLK_PIN       38  // MSM261DGT003 PDM clock
+#define I2S_DATA_IN_PIN   39  // MSM261DGT003 PDM data
+#define STATUS_LED_PIN     3  // Ordinary onboard indicator LED (not WS2812)
 
 struct CRGB {
     uint8_t r;
@@ -128,10 +127,11 @@ inline void setStatusLed(const CRGB& color) {
         lastStatusLed.b == color.b) {
         return;
     }
-    rgbLedWriteOrdered(WS2812_LED_PIN, LED_COLOR_ORDER_GRB,
-                       scaleLedChannel(color.r),
-                       scaleLedChannel(color.g),
-                       scaleLedChannel(color.b));
+
+    // DFR1154 has a single ordinary LED on GPIO3, so RGB colors collapse to on/off.
+    // Any non-black status color turns the LED on.
+    const bool enabled = (color.r != 0U || color.g != 0U || color.b != 0U);
+    digitalWrite(STATUS_LED_PIN, enabled ? HIGH : LOW);
     lastStatusLed = color;
     statusLedNeedsRefresh = false;
 }
@@ -188,7 +188,7 @@ uint16_t currentBufferSize = DEFAULT_BUFFER_SIZE;
 // PDM microphones output decimated samples directly
 // The hardware PDM decimation produces samples already close to correct range
 // Typical range: 0-3 for PDM vs 11-13 for I2S microphones
-uint8_t i2sShiftBits = 0;  // Fixed for Unit Mini PDM capture
+uint8_t i2sShiftBits = 0;  // Fixed for DFR1154 PDM capture
 
 // -- Audio metering / clipping diagnostics
 uint16_t lastPeakAbs16 = 0;       // last block peak absolute value (0..32767)
@@ -290,8 +290,8 @@ const uint8_t PDM_UNSIGNED_CONFIDENCE_ON = 6;
 const uint8_t PDM_UNSIGNED_CONFIDENCE_OFF = 2;
 const uint16_t PDM_PROBE_SETTLE_MS = 650;
 const uint8_t PDM_PROBE_MEASURE_READS = 5;
-const char* DEVICE_TITLE = "M5 Atom RTSP Microphone";
-const char* DEVICE_INPUT_PROFILE = "PDM input profile (AtomS3 Lite + Unit Mini PDM tuned)";
+const char* DEVICE_TITLE = "DFRobot DFR1154 RTSP Microphone";
+const char* DEVICE_INPUT_PROFILE = "PDM input profile (DFRobot DFR1154 onboard MSM261DGT003)";
 const char* FILTER_CHAIN_BASE = "PDM PCM -> stable DC normalize when needed -> 2nd-order Butterworth high-pass -> optional noise bed suppressor -> manual gain -> limiter -> optional AGC";
 
 // -- High-pass filter (biquad) to cut low-frequency rumble
@@ -1231,7 +1231,7 @@ void resetToDefaultSettings() {
     currentSampleRate = DEFAULT_SAMPLE_RATE;
     currentGainFactor = DEFAULT_GAIN_FACTOR;
     currentBufferSize = DEFAULT_BUFFER_SIZE;
-    i2sShiftBits = 0;  // Fixed for Unit Mini PDM capture
+    i2sShiftBits = 0;  // Fixed for DFR1154 PDM capture
 
     autoRecoveryEnabled = false;
     autoThresholdEnabled = true;
@@ -1414,7 +1414,7 @@ static void setupArduinoOta() {
     });
 
     ArduinoOTA.begin();
-    simplePrintln("OTA ready: pio run -e m5stack-atoms3-lite-ota -t upload");
+    simplePrintln("OTA ready on port " + String(OTA_PORT));
     simplePrintln("OTA target: " + networkHostname + ".local:" + String(OTA_PORT));
 }
 
@@ -2114,7 +2114,7 @@ static esp_err_t i2sMicRead(void* dest, size_t size, size_t* bytesRead, uint32_t
     return i2s_channel_read(i2sRxChannel, dest, size, bytesRead, timeoutMs);
 }
 
-// I2S setup for AtomS3 Lite + Unit Mini PDM using the ESP-IDF 5 PDM RX channel driver.
+// I2S setup for the DFR1154 onboard MSM261DGT003 using the ESP-IDF 5 PDM RX channel driver.
 static void shutdownModernI2sDriver() {
     if (!i2sRxChannel) {
         return;
@@ -2942,12 +2942,14 @@ static void rejectBusyRtspClient(WiFiClient &client) {
 // Web UI is a separate module (WebUI.*)
 
 void setup() {
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    digitalWrite(STATUS_LED_PIN, LOW);
     setStatusLed(CRGB(0, 0, 0));
 
     Serial.begin(115200);
     delay(500);
     Serial.println("\n\n=== ESP32 RTSP Mic Starting ===");
-    Serial.println("Board: M5Stack AtomS3 Lite");
+    Serial.println("Board: DFRobot DFR1154 ESP32-S3 AI Camera (N16R8)");
 
     // Create task exit semaphore for confirmed Core 1 task shutdown
     taskExitSemaphore = xSemaphoreCreateBinary();
