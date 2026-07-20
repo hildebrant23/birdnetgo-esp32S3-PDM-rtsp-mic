@@ -1,12 +1,18 @@
+/* DFRobot DFR1154 BirdNET-Go RTSP microphone v5.0
+ * Capture: vendor-compatible ESP_I2S PDM RX on GPIO38/39
+ * DSP: deterministic DC blocker; no signed/unsigned mode switching
+ * Network: PSRAM jitter buffer + independent RTP/TCP sender
+ */
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <ESPmDNS.h>
 #include <esp_err.h>
-#include "driver/i2s_common.h"
-#include "driver/i2s_pdm.h"
+#include "ESP_I2S.h"
 #include <Preferences.h>
+#include "freertos/ringbuf.h"
+#include "esp_heap_caps.h"
 #include <math.h>
 #include <time.h>
 #include <errno.h>
@@ -54,6 +60,23 @@ static const uint8_t MAX_RTSP_CLIENTS = 2;
 WiFiClient* volatile streamClient = NULL;
 TaskHandle_t audioCaptureTaskHandle = NULL;
 volatile bool audioTaskRunning = false;
+static RingbufHandle_t audioRingBuffer = NULL;
+static StaticRingbuffer_t* audioRingControl = NULL;
+static uint8_t* audioRingStorage = NULL;
+static bool audioRingUsesPsram = false;
+static size_t audioRingCapacityBytes = 0;
+static TaskHandle_t networkSenderTaskHandle = NULL;
+static volatile bool networkSenderTaskRunning = false;
+static volatile uint32_t audioRingDroppedBlocks = 0;
+static volatile uint32_t audioRingHighWaterBytes = 0;
+static volatile uint32_t audioRingQueuedBytes = 0;
+// Prefer a large PSRAM-backed jitter buffer. At 48 kHz mono L16, 256 KiB is
+// about 2.73 seconds of audio. If PSRAM allocation fails, use 24 KiB internal
+// RAM (about 256 ms) rather than consuming excessive internal heap.
+static constexpr size_t AUDIO_RING_PSRAM_BYTES = 256U * 1024U;
+static constexpr size_t AUDIO_RING_INTERNAL_FALLBACK_BYTES = 24U * 1024U;
+static constexpr unsigned long RTSP_POST_PLAY_GRACE_MS = 150UL;
+
 
 // Cross-core synchronization primitives
 portMUX_TYPE logMux = portMUX_INITIALIZER_UNLOCKED;  // spinlock for log ring buffer
@@ -69,7 +92,7 @@ static inline void crossCoreMemoryBarrier() {
 }
 
 // ================== SETTINGS (ESP32 RTSP Mic for BirdNET-Go) ==================
-#define FW_VERSION "4.1.0-dfr1154"
+#define FW_VERSION "5.0.0-dfr1154-esp-i2s"
 // Expose FW version as a global C string for WebUI/API
 const char* FW_VERSION_STR = FW_VERSION;
 static const uint16_t OTA_PORT = 3232;
@@ -98,11 +121,10 @@ static const uint32_t SUPPORTED_PDM_SAMPLE_RATES[] = {16000, 24000, 32000, 48000
 #define OVERHEAT_LIMIT_STEP_C 5
 
 // -- Pins (DFRobot DFR1154)
-// Verified against DFRobot's official Recording & Playback example.
-#define I2S_CLK_PIN       38  // MSM261DGT003 PDM clock
-#define I2S_DATA_IN_PIN   39  // MSM261DGT003 PDM data
-#define STATUS_LED_PIN     3  // Ordinary onboard indicator LED (not WS2812)
-
+// Verified against DFRobot official example.
+#define I2S_CLK_PIN 38
+#define I2S_DATA_IN_PIN 39
+#define STATUS_LED_PIN 3
 struct CRGB {
     uint8_t r;
     uint8_t g;
@@ -121,21 +143,12 @@ static uint8_t scaleLedChannel(uint8_t channel) {
 }
 
 inline void setStatusLed(const CRGB& color) {
-    if (!statusLedNeedsRefresh &&
-        lastStatusLed.r == color.r &&
-        lastStatusLed.g == color.g &&
-        lastStatusLed.b == color.b) {
-        return;
-    }
-
-    // DFR1154 has a single ordinary LED on GPIO3, so RGB colors collapse to on/off.
-    // Any non-black status color turns the LED on.
+    if (!statusLedNeedsRefresh && lastStatusLed.r == color.r && lastStatusLed.g == color.g && lastStatusLed.b == color.b) return;
     const bool enabled = (color.r != 0U || color.g != 0U || color.b != 0U);
     digitalWrite(STATUS_LED_PIN, enabled ? HIGH : LOW);
     lastStatusLed = color;
     statusLedNeedsRefresh = false;
 }
-
 // -- Servers
 WiFiServer rtspServer(8554);
 String networkHostname = DEFAULT_NETWORK_HOSTNAME;
@@ -161,6 +174,9 @@ static void clearAudioDiagnostics();
 static void sendRTPPacket(RtspSession &session, int16_t* audioData, int numSamples);
 static void sendRTPPacketsToActiveSessions(int16_t* audioData, int numSamples);
 static esp_err_t i2sMicRead(void* dest, size_t size, size_t* bytesRead, uint32_t timeoutMs);
+static void flushAudioRingBuffer();
+static bool queueAudioBlock(const int16_t* data, uint16_t samples);
+static bool startNetworkSenderTask();
 // Note: Audio buffers now allocated by Core 1 task
 
 // -- Global state
@@ -216,7 +232,8 @@ volatile bool i2sPdmClkInverted = false;
 volatile bool i2sPdmProbeFoundSigned = false;
 volatile bool i2sDriverOk = false;
 volatile int32_t i2sLastError = ESP_OK;
-static i2s_chan_handle_t i2sRxChannel = NULL;
+static I2SClass dfrPdmMic;
+static volatile bool dfrPdmMicStarted = false;
 volatile uint32_t audioFallbackBlockCount = 0;
 volatile uint32_t i2sLastGapMs = 0;
 volatile float audioPipelineLoadPct = 0.0f;
@@ -291,8 +308,19 @@ const uint8_t PDM_UNSIGNED_CONFIDENCE_OFF = 2;
 const uint16_t PDM_PROBE_SETTLE_MS = 650;
 const uint8_t PDM_PROBE_MEASURE_READS = 5;
 const char* DEVICE_TITLE = "DFRobot DFR1154 RTSP Microphone";
-const char* DEVICE_INPUT_PROFILE = "PDM input profile (DFRobot DFR1154 onboard MSM261DGT003)";
-const char* FILTER_CHAIN_BASE = "PDM PCM -> stable DC normalize when needed -> 2nd-order Butterworth high-pass -> optional noise bed suppressor -> manual gain -> limiter -> optional AGC";
+const char* DEVICE_INPUT_PROFILE = "DFR1154 MSM261DGT003 via vendor ESP_I2S PDM RX";
+const char* FILTER_CHAIN_BASE = "PDM PCM -> deterministic DC blocker -> fixed normalization -> optional HPF/noise suppression -> manual gain -> limiter -> optional AGC";
+
+// Deterministic DC blocker for the documented MSM261DGT003 DC component.
+struct DcBlocker {
+    float x1{0.0f}, y1{0.0f}, r{0.9974f};
+    void configure(uint32_t rate, float cutoff=20.0f) {
+        float fs=max(8000.0f,(float)rate); r=expf(-2.0f*PI*cutoff/fs); reset();
+    }
+    inline float process(float x) { float y=x-x1+r*y1; x1=x; y1=y; return y; }
+    void reset() { x1=0.0f; y1=0.0f; }
+};
+static constexpr float DFR1154_PDM_NORMALIZE_GAIN = 32.0f;
 
 // -- High-pass filter (biquad) to cut low-frequency rumble
 struct Biquad {
@@ -350,7 +378,7 @@ uint32_t resetIntervalHours = 24; // Default 24 hours
 // -- Configurable thresholds
 uint32_t minAcceptableRate = 50;        // Minimum acceptable packet rate (restart below this)
 uint32_t performanceCheckInterval = 15; // Check interval in minutes
-uint8_t cpuFrequencyMhz = 160;          // CPU frequency (default 160 MHz — sufficient for this workload)
+uint8_t cpuFrequencyMhz = 240;          // CPU frequency (default 160 MHz — sufficient for this workload)
 
 // -- WiFi TX power (configurable)
 float wifiTxPowerDbm = DEFAULT_WIFI_TX_DBM;
@@ -867,44 +895,48 @@ void checkPerformance() {
 
 // WiFi health check
 void checkWiFiHealth() {
+    static bool initialized = false;
     static bool prevConnected = false;
     static IPAddress prevIp(0, 0, 0, 0);
-
     bool connected = (WiFi.status() == WL_CONNECTED);
+
+    // Establish the baseline without rebinding an already healthy RTSP server.
+    if (!initialized) {
+        initialized = true;
+        prevConnected = connected;
+        if (connected) prevIp = WiFi.localIP();
+        applyWifiTxPower(false);
+        return;
+    }
+
     if (!connected) {
-        // Stop streaming before reconnecting — no point sending RTP into a dead radio
         if (isStreaming) {
             requestStreamStop("WiFi disconnect");
-            if (!stopAudioCaptureTask()) {
-                simplePrintln("WiFi disconnect: audio task did not stop cleanly");
-            }
         }
         simplePrintln("WiFi disconnected! Reconnecting...");
         WiFi.reconnect();
     } else {
         IPAddress ip = WiFi.localIP();
-        // On reconnect/IP change, make sure RTSP server socket is listening on new interface.
         if (!prevConnected || ip != prevIp) {
             simplePrintln("WiFi up: IP=" + ip.toString() + " GW=" + WiFi.gatewayIP().toString());
-            if (rtspServerEnabled) {
+            if (rtspServerEnabled && countRtspClients() == 0) {
                 rtspServer.stop();
                 delay(20);
                 rtspServer.begin();
                 rtspServer.setNoDelay(true);
                 simplePrintln("RTSP server rebound on :8554");
+            } else if (countRtspClients() > 0) {
+                simplePrintln("RTSP rebind deferred: active client present");
             }
         }
         prevIp = ip;
     }
-
     prevConnected = connected;
 
-    // Re-apply TX power WITHOUT logging (prevent periodic log spam)
     applyWifiTxPower(false);
-
     if (connected) {
         int32_t rssi = WiFi.RSSI();
-        if (rssi < -85) {
+        if (rssi < -75) {
             simplePrintln("WARNING: Weak WiFi signal: " + String(rssi) + " dBm");
         }
     }
@@ -1137,8 +1169,10 @@ bool saveAudioSettings() {
     if (ohLimit < OVERHEAT_MIN_LIMIT_C) ohLimit = OVERHEAT_MIN_LIMIT_C;
     if (ohLimit > OVERHEAT_MAX_LIMIT_C) ohLimit = OVERHEAT_MAX_LIMIT_C;
     rememberWrite(audioPrefs.putUInt("ohThresh", ohLimit));
-    rememberWrite(audioPrefs.putString("ohReason", overheatLastReason));
-    rememberWrite(audioPrefs.putString("ohStamp", overheatLastTimestamp));
+    // Empty optional strings legitimately write zero payload bytes; do not treat
+    // that as failure of the complete settings transaction.
+    audioPrefs.putString("ohReason", overheatLastReason);
+    audioPrefs.putString("ohStamp", overheatLastTimestamp);
     rememberWrite(audioPrefs.putFloat("ohTripC", overheatTripTemp));
     rememberWrite(audioPrefs.putBool("ohLatched", overheatLatched));
     audioPrefs.end();
@@ -1239,7 +1273,7 @@ void resetToDefaultSettings() {
     resetIntervalHours = 24;
     minAcceptableRate = computeRecommendedMinRate();
     performanceCheckInterval = 15;
-    cpuFrequencyMhz = 160;
+    cpuFrequencyMhz = 240;
     wifiTxPowerDbm = DEFAULT_WIFI_TX_DBM;
     highpassEnabled = DEFAULT_HPF_ENABLED;
     highpassCutoffHz = DEFAULT_HPF_CUTOFF_HZ;
@@ -1496,6 +1530,126 @@ static void updateFftFromBlock(const int16_t* samples, uint16_t count) {
     portEXIT_CRITICAL(&fftMux);
 }
 
+// ================== BUFFERED NETWORK PIPELINE ==================
+static void flushAudioRingBuffer() {
+    if (!audioRingBuffer) return;
+    size_t n = 0; void* item = NULL;
+    while ((item = xRingbufferReceive(audioRingBuffer, &n, 0)) != NULL) {
+        audioRingQueuedBytes = (audioRingQueuedBytes >= n) ? audioRingQueuedBytes - n : 0;
+        vRingbufferReturnItem(audioRingBuffer, item);
+    }
+}
+static bool queueAudioBlock(const int16_t* data, uint16_t samples) {
+    if (!audioRingBuffer || !data || !samples) return false;
+    size_t n = (size_t)samples * sizeof(int16_t);
+    if (xRingbufferSend(audioRingBuffer, data, n, 0) != pdTRUE) {
+        audioRingDroppedBlocks++;
+        return false;
+    }
+    audioRingQueuedBytes += n;
+    if (audioRingQueuedBytes > audioRingHighWaterBytes) audioRingHighWaterBytes = audioRingQueuedBytes;
+    return true;
+}
+static void networkSenderTask(void*) {
+    networkSenderTaskRunning = true;
+    Serial.println("[Net] Buffered RTSP sender started");
+    unsigned long lastLog = millis();
+    while (networkSenderTaskRunning) {
+        if (stopStreamRequested) {
+            for (uint8_t i=0; i<MAX_RTSP_CLIENTS; ++i)
+                if (rtspSessions[i].occupied && rtspSessions[i].streaming) closeRtspSession(rtspSessions[i], true);
+            updateStreamingStateFromSessions(); flushAudioRingBuffer();
+            streamCleanupDone = true; crossCoreMemoryBarrier();
+            while (stopStreamRequested && networkSenderTaskRunning) vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        size_t n=0; int16_t* block=(int16_t*)xRingbufferReceive(audioRingBuffer,&n,pdMS_TO_TICKS(20));
+        if (block) {
+            audioRingQueuedBytes=(audioRingQueuedBytes>=n)?audioRingQueuedBytes-n:0;
+            int samples=(int)(n/sizeof(int16_t));
+            if (samples>0 && countStreamingRtspClients()>0) { sendRTPPacketsToActiveSessions(block,samples); audioBlocksSent++; }
+            vRingbufferReturnItem(audioRingBuffer,block);
+        }
+        for (uint8_t i=0;i<MAX_RTSP_CLIENTS;++i)
+            if (rtspSessions[i].occupied && rtspSessions[i].streaming) pollStreamingRtspCommands(rtspSessions[i]);
+        if (millis()-lastLog>30000UL) {
+            Serial.printf("[Net] blocks=%lu netDrop=%lu ringDrop=%lu queued=%luB high=%luB cap=%luB mem=%s heap=%uKB psram=%uKB\n",
+                          audioBlocksSent, audioPacketsDropped, audioRingDroppedBlocks,
+                          audioRingQueuedBytes, audioRingHighWaterBytes,
+                          (unsigned long)audioRingCapacityBytes,
+                          audioRingUsesPsram ? "PSRAM" : "internal",
+                          ESP.getFreeHeap() / 1024U, ESP.getFreePsram() / 1024U);
+            lastLog=millis();
+        }
+        taskYIELD();
+    }
+    networkSenderTaskHandle=NULL; networkSenderTaskRunning=false; vTaskDelete(NULL);
+}
+static bool allocateAudioRingBuffer() {
+    if (audioRingBuffer) return true;
+
+    audioRingControl = (StaticRingbuffer_t*)heap_caps_calloc(
+        1, sizeof(StaticRingbuffer_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!audioRingControl) {
+        simplePrintln("FATAL: audio ring control allocation failed");
+        return false;
+    }
+
+    if (psramFound()) {
+        audioRingStorage = (uint8_t*)heap_caps_malloc(
+            AUDIO_RING_PSRAM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (audioRingStorage) {
+            audioRingCapacityBytes = AUDIO_RING_PSRAM_BYTES;
+            audioRingUsesPsram = true;
+        }
+    }
+
+    if (!audioRingStorage) {
+        audioRingStorage = (uint8_t*)heap_caps_malloc(
+            AUDIO_RING_INTERNAL_FALLBACK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        audioRingCapacityBytes = audioRingStorage ? AUDIO_RING_INTERNAL_FALLBACK_BYTES : 0;
+        audioRingUsesPsram = false;
+    }
+
+    if (!audioRingStorage) {
+        heap_caps_free(audioRingControl);
+        audioRingControl = NULL;
+        simplePrintln("FATAL: audio ring storage allocation failed");
+        return false;
+    }
+
+    audioRingBuffer = xRingbufferCreateStatic(
+        audioRingCapacityBytes, RINGBUF_TYPE_NOSPLIT,
+        audioRingStorage, audioRingControl);
+    if (!audioRingBuffer) {
+        heap_caps_free(audioRingStorage);
+        heap_caps_free(audioRingControl);
+        audioRingStorage = NULL;
+        audioRingControl = NULL;
+        audioRingCapacityBytes = 0;
+        simplePrintln("FATAL: static audio ring creation failed");
+        return false;
+    }
+
+    simplePrintln(String("Audio ring: ") + String((uint32_t)(audioRingCapacityBytes / 1024U)) +
+                  " KiB in " + (audioRingUsesPsram ? String("PSRAM") : String("internal RAM")) +
+                  ", PSRAM free " + String((uint32_t)(ESP.getFreePsram() / 1024U)) + " KiB");
+    return true;
+}
+
+static bool startNetworkSenderTask() {
+    if (networkSenderTaskHandle) return true;
+    if (!allocateAudioRingBuffer()) return false;
+    networkSenderTaskRunning=true;
+    if (xTaskCreatePinnedToCore(networkSenderTask,"RTSPSender",6144,NULL,8,&networkSenderTaskHandle,0)!=pdPASS) {
+        networkSenderTaskHandle=NULL;
+        networkSenderTaskRunning=false;
+        simplePrintln("FATAL: RTSP sender task creation failed");
+        return false;
+    }
+    return true;
+}
+
 // ================== CORE 1: FULL AUDIO PIPELINE ==================
 // I2S capture → process (HPF, gain, AGC) → RTP → WiFi
 // Uses streamClient pointer (set by Core 0 on PLAY, cleared here on failure)
@@ -1532,6 +1686,8 @@ void audioCaptureTask(void* parameter) {
     uint32_t localHpfConfigSampleRate = hpfConfigSampleRate;
     uint16_t localHpfConfigCutoff = hpfConfigCutoff;
     bool localHighpassEnabled = highpassEnabled;
+    DcBlocker localDcBlocker;
+    localDcBlocker.configure(currentSampleRate);
 
     // AGC, limiter, and noise-filter state (local)
     float localAgcMult = 1.0f;
@@ -1552,31 +1708,12 @@ void audioCaptureTask(void* parameter) {
     unsigned long lastGoodCaptureMs = millis();
     int16_t lastOutputSample = 0;
     bool lastBlockWasConcealment = false;
-    bool localUnsignedPdm = false;
-    bool localPdmDcInitialized = false;
-    uint8_t localUnsignedPdmConfidence = 0;
-    float localPdmDc = 0.0f;
     const uint32_t readTimeoutMs = max(20UL, min(200UL,
         ((unsigned long)readBufferSamples * 1000UL) / max((uint32_t)1, currentSampleRate) + 10UL));
 
     while (audioTaskRunning) {
-        // Check if Core 0 requested us to stop streaming
-        if (stopStreamRequested) {
-            for (uint8_t i = 0; i < MAX_RTSP_CLIENTS; ++i) {
-                if (rtspSessions[i].occupied && rtspSessions[i].streaming) {
-                    closeRtspSession(rtspSessions[i], true);
-                }
-            }
-            updateStreamingStateFromSessions();
-            streamCleanupDone = true;
-            crossCoreMemoryBarrier();
-            // Wait for Core 0 to clear stopStreamRequested
-            while (stopStreamRequested && audioTaskRunning) {
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-            continue;
-        }
-
+        // The independent network task owns RTSP sockets and stop handling.
+        if (stopStreamRequested) vTaskDelay(pdMS_TO_TICKS(2));
         // Keep I2S capture running even when no RTSP client is active,
         // so /api/audio_status can show live raw-mic diagnostics.
         bool streamActive = (countStreamingRtspClients() > 0);
@@ -1622,8 +1759,7 @@ void audioCaptureTask(void* parameter) {
             publishWebAudioFrame(outputBuffer, chunkSamples);
 
             if (streamActive) {
-                sendRTPPacketsToActiveSessions(outputBuffer, chunkSamples);
-                audioBlocksSent++;
+                queueAudioBlock(outputBuffer, chunkSamples);
                 packetCount++;
 
                 float blockMs = (1000.0f * (float)chunkSamples) / max((float)currentSampleRate, 1.0f);
@@ -1656,6 +1792,7 @@ void audioCaptureTask(void* parameter) {
             localHpfConfigCutoff = hpfConfigCutoff;
             localHighpassEnabled = highpassEnabled;
             portEXIT_CRITICAL(&hpfMux);
+            localDcBlocker.configure(currentSampleRate);
         }
 
         // Determine effective gain (manual * AGC if enabled)
@@ -1695,63 +1832,12 @@ void audioCaptureTask(void* parameter) {
 
         float rawMean = (samplesRead > 0) ? (rawSum / (float)samplesRead) : 0.0f;
         int32_t rawSpan = (rawMax >= rawMin) ? ((int32_t)rawMax - (int32_t)rawMin) : 0;
-        bool unsignedCandidate = (samplesRead > 0 &&
-                                  rawMin >= 0 &&
-                                  rawMax <= (int16_t)PDM_UNSIGNED_MAX_CODE &&
-                                  rawSpan >= (int32_t)PDM_UNSIGNED_MIN_SPAN &&
-                                  rawMin >= PDM_UNSIGNED_EDGE_MARGIN &&
-                                  rawMean >= PDM_UNSIGNED_MIN_MEAN &&
-                                  rawMean >= ((float)rawSpan * PDM_UNSIGNED_MIN_MEAN_TO_SPAN));
-        if (unsignedCandidate) {
-            if (localUnsignedPdmConfidence < PDM_UNSIGNED_CONFIDENCE_MAX) {
-                localUnsignedPdmConfidence++;
-            }
-        } else if (localUnsignedPdmConfidence > 0) {
-            localUnsignedPdmConfidence--;
-        }
-
-        if (!localUnsignedPdm && localUnsignedPdmConfidence >= PDM_UNSIGNED_CONFIDENCE_ON) {
-            localUnsignedPdm = true;
-            localPdmDc = rawMean;
-            localPdmDcInitialized = true;
-            localHpf.reset();
-        } else if (localUnsignedPdm && localUnsignedPdmConfidence <= PDM_UNSIGNED_CONFIDENCE_OFF) {
-            localUnsignedPdm = false;
-            localPdmDcInitialized = false;
-            localHpf.reset();
-        }
-        if (localUnsignedPdm && !localPdmDcInitialized) {
-            localPdmDc = rawMean;
-            localPdmDcInitialized = true;
-        }
-        portENTER_CRITICAL(&diagMux);
-        i2sLikelyUnsignedPcm = localUnsignedPdm;
-        portEXIT_CRITICAL(&diagMux);
-
-        float pdmDcAlpha = 0.0f;
-        if (localUnsignedPdm) {
-            float dcDenom = (float)currentSampleRate * PDM_UNSIGNED_DC_TRACK_SECONDS;
-            if (dcDenom < 1.0f) dcDenom = 1.0f;
-            pdmDcAlpha = 1.0f / dcDenom;
-        }
+        i2sLikelyUnsignedPcm = false;
 
         // Second pass: DSP and output generation.
         for (int i = 0; i < samplesRead; i++) {
             int16_t raw = captureBuffer[i];
-
-            float sample;
-            if (localUnsignedPdm) {
-                // Keep unsigned-PDM scaling fixed per center band so weak all-positive
-                // blocks do not get over-amplified into gritty/raspy audio.
-                float unsignedNormalizeGain =
-                    (localPdmDc < PDM_UNSIGNED_LOW_CENTER_MAX)
-                        ? PDM_UNSIGNED_LOW_NORMALIZE_GAIN
-                        : PDM_UNSIGNED_HIGH_NORMALIZE_GAIN;
-                localPdmDc += ((float)raw - localPdmDc) * pdmDcAlpha;
-                sample = ((float)raw - localPdmDc) * unsignedNormalizeGain;
-            } else {
-                sample = (float)(raw >> i2sShiftBits);
-            }
+            float sample = localDcBlocker.process((float)raw) * DFR1154_PDM_NORMALIZE_GAIN;
 
             if (localHighpassEnabled) {
                 sample = localHpf.process(sample);
@@ -1954,9 +2040,7 @@ void audioCaptureTask(void* parameter) {
         }
 
         if (streamActive) {
-            // Send RTP packet
-            sendRTPPacketsToActiveSessions(outputBuffer, samplesRead);
-            audioBlocksSent++;
+            queueAudioBlock(outputBuffer, samplesRead);
             packetCount++;
         }
 
@@ -1967,18 +2051,6 @@ void audioCaptureTask(void* parameter) {
         portENTER_CRITICAL(&diagMux);
         audioPipelineLoadPct += (instLoad - audioPipelineLoadPct) * 0.15f;
         portEXIT_CRITICAL(&diagMux);
-
-        // Process incoming RTSP commands during streaming (~every 50ms)
-        // Keeps all socket I/O on Core 1 during streaming
-        static unsigned long lastRtspCheck = 0;
-        if (streamActive && (millis() - lastRtspCheck > 50)) {
-            lastRtspCheck = millis();
-            for (uint8_t i = 0; i < MAX_RTSP_CLIENTS; ++i) {
-                if (rtspSessions[i].occupied && rtspSessions[i].streaming) {
-                    pollStreamingRtspCommands(rtspSessions[i]);
-                }
-            }
-        }
 
         taskYIELD();
     }
@@ -2002,6 +2074,7 @@ static void drainTaskExitSemaphore() {
 }
 
 bool startAudioCaptureTask() {
+    if (!startNetworkSenderTask()) return false;
     if (audioCaptureTaskHandle != NULL) {
         // Task already alive — it will pick up via isStreaming/streamClient
         return true;
@@ -2107,266 +2180,30 @@ bool requestStreamStop(const char* reason) {
 }
 
 static esp_err_t i2sMicRead(void* dest, size_t size, size_t* bytesRead, uint32_t timeoutMs) {
-    if (!i2sRxChannel) {
-        if (bytesRead) *bytesRead = 0;
-        return ESP_ERR_INVALID_STATE;
-    }
-    return i2s_channel_read(i2sRxChannel, dest, size, bytesRead, timeoutMs);
+    if (bytesRead) *bytesRead=0;
+    if (!dfrPdmMicStarted || !dest || !size) return ESP_ERR_INVALID_STATE;
+    dfrPdmMic.setTimeout(timeoutMs);
+    size_t got=dfrPdmMic.readBytes((char*)dest,size);
+    if (bytesRead) *bytesRead=got;
+    return got ? ESP_OK : ESP_ERR_TIMEOUT;
 }
-
-// I2S setup for the DFR1154 onboard MSM261DGT003 using the ESP-IDF 5 PDM RX channel driver.
-static void shutdownModernI2sDriver() {
-    if (!i2sRxChannel) {
-        return;
-    }
-
-    esp_err_t err = i2s_channel_disable(i2sRxChannel);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        simplePrintln("WARNING: I2S channel disable returned " + String(esp_err_to_name(err)));
-    }
-
-    err = i2s_del_channel(i2sRxChannel);
-    if (err != ESP_OK) {
-        simplePrintln("WARNING: I2S channel delete returned " + String(esp_err_to_name(err)));
-    }
-    i2sRxChannel = NULL;
+static void shutdownDfrPdmDriver() {
+    if (dfrPdmMicStarted) dfrPdmMic.end();
+    dfrPdmMicStarted=false; i2sDriverOk=false;
 }
-
-static i2s_pdm_slot_mask_t pdmLine0SlotMask(bool useLeftSlot) {
-#if SOC_I2S_PDM_MAX_RX_LINES > 1
-    return useLeftSlot ? I2S_PDM_RX_LINE0_SLOT_LEFT : I2S_PDM_RX_LINE0_SLOT_RIGHT;
-#else
-    return useLeftSlot ? I2S_PDM_SLOT_LEFT : I2S_PDM_SLOT_RIGHT;
-#endif
-}
-
-static bool setupModernPdmDriverCandidate(uint16_t dmaBufLen, uint8_t dmaBufCount,
-                                          bool useLeftSlot, bool clkInvert,
-                                          bool verboseLogs) {
-    shutdownModernI2sDriver();
-
-    i2s_chan_config_t chanConfig = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    chanConfig.dma_desc_num = dmaBufCount;
-    chanConfig.dma_frame_num = dmaBufLen;
-
-    esp_err_t err = i2s_new_channel(&chanConfig, NULL, &i2sRxChannel);
-    if (err != ESP_OK) {
-        i2sLastError = err;
-        if (verboseLogs) {
-            simplePrintln("ERROR: I2S new_channel failed: " + String(esp_err_to_name(err)));
-        }
-        i2sRxChannel = NULL;
-        return false;
-    }
-
-    i2s_pdm_rx_config_t pdmConfig = {
-        .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(currentSampleRate),
-        .slot_cfg = I2S_PDM_RX_SLOT_PCM_FMT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
-        .gpio_cfg = {}
-    };
-    pdmConfig.slot_cfg.slot_mask = pdmLine0SlotMask(useLeftSlot);
-#if SOC_I2S_SUPPORTS_PDM_RX_HP_FILTER
-    // Keep the driver capture path honest; firmware DSP owns DC removal / HPF.
-    pdmConfig.slot_cfg.hp_en = false;
-    pdmConfig.slot_cfg.hp_cut_off_freq_hz = 35.5f;
-    pdmConfig.slot_cfg.amplify_num = 1;
-#endif
-    pdmConfig.gpio_cfg.clk = (gpio_num_t)I2S_CLK_PIN;
-#if SOC_I2S_PDM_MAX_RX_LINES > 1
-    for (uint8_t i = 0; i < SOC_I2S_PDM_MAX_RX_LINES; ++i) {
-        pdmConfig.gpio_cfg.dins[i] = I2S_GPIO_UNUSED;
-    }
-    pdmConfig.gpio_cfg.dins[0] = (gpio_num_t)I2S_DATA_IN_PIN;
-#else
-    pdmConfig.gpio_cfg.din = (gpio_num_t)I2S_DATA_IN_PIN;
-#endif
-    pdmConfig.gpio_cfg.invert_flags.clk_inv = clkInvert ? 1 : 0;
-
-    err = i2s_channel_init_pdm_rx_mode(i2sRxChannel, &pdmConfig);
-    if (err != ESP_OK) {
-        i2sLastError = err;
-        if (verboseLogs) {
-            simplePrintln("ERROR: I2S PDM RX init failed: " + String(esp_err_to_name(err)));
-        }
-        shutdownModernI2sDriver();
-        return false;
-    }
-
-    err = i2s_channel_enable(i2sRxChannel);
-    if (err != ESP_OK) {
-        i2sLastError = err;
-        if (verboseLogs) {
-            simplePrintln("ERROR: I2S channel enable failed: " + String(esp_err_to_name(err)));
-        }
-        shutdownModernI2sDriver();
-        return false;
-    }
-
-    i2sLastError = ESP_OK;
-    return true;
-}
-
-static bool isBetterPdmCandidate(const PdmProbeResult& candidate, const PdmProbeResult& best) {
-    if (!candidate.valid) return false;
-    if (!best.valid) return true;
-    if (candidate.spansZero != best.spansZero) return candidate.spansZero;
-
-    float candidateDcRatio = fabsf((float)candidate.rawMean) / max(1.0f, (float)candidate.rawSpan);
-    float bestDcRatio = fabsf((float)best.rawMean) / max(1.0f, (float)best.rawSpan);
-    if (fabsf(candidateDcRatio - bestDcRatio) > 0.20f) return candidateDcRatio < bestDcRatio;
-    if (candidate.rawSpan != best.rawSpan) return candidate.rawSpan > best.rawSpan;
-    if (candidate.rawPeakAbs != best.rawPeakAbs) return candidate.rawPeakAbs > best.rawPeakAbs;
-    if (candidate.useLeftSlot != best.useLeftSlot) return candidate.useLeftSlot;
-    if (candidate.clkInvert != best.clkInvert) return !candidate.clkInvert;
-    return false;
-}
-
-static PdmProbeResult probeModernPdmCandidate(uint16_t dmaBufLen, uint8_t dmaBufCount,
-                                              bool useLeftSlot, bool clkInvert,
-                                              int16_t* probeBuffer, uint16_t probeSamples) {
-    PdmProbeResult result;
-    result.useLeftSlot = useLeftSlot;
-    result.clkInvert = clkInvert;
-
-    if (!probeBuffer || probeSamples == 0) {
-        return result;
-    }
-    if (!setupModernPdmDriverCandidate(dmaBufLen, dmaBufCount, useLeftSlot, clkInvert, false)) {
-        simplePrintln("Modern PDM probe " + String(useLeftSlot ? "left" : "right") +
-                      (clkInvert ? " / clk inverted" : " / normal clock") +
-                      " setup failed: " + String(esp_err_to_name((esp_err_t)i2sLastError)));
-        return result;
-    }
-
-    size_t bytesRead = 0;
-    unsigned long settleUntil = millis() + PDM_PROBE_SETTLE_MS;
-    do {
-        (void)i2sMicRead(probeBuffer, probeSamples * sizeof(int16_t), &bytesRead, 80);
-    } while (millis() < settleUntil);
-
-    int16_t rawMin = 32767;
-    int16_t rawMax = -32768;
-    uint32_t rawPeak = 0;
-    int64_t rawSum = 0;
-    uint32_t totalSamples = 0;
-
-    for (uint8_t pass = 0; pass < PDM_PROBE_MEASURE_READS; ++pass) {
-        esp_err_t err = i2sMicRead(probeBuffer, probeSamples * sizeof(int16_t), &bytesRead, 80);
-        if (err != ESP_OK || bytesRead == 0) {
-            continue;
-        }
-
-        uint16_t samples = (uint16_t)(bytesRead / sizeof(int16_t));
-        for (uint16_t i = 0; i < samples; ++i) {
-            int16_t raw = probeBuffer[i];
-            if (raw < rawMin) rawMin = raw;
-            if (raw > rawMax) rawMax = raw;
-            uint32_t absRaw = (uint32_t)abs((int)raw);
-            if (absRaw > rawPeak) rawPeak = absRaw;
-            rawSum += raw;
-        }
-        totalSamples += samples;
-    }
-
-    if (totalSamples == 0) {
-        simplePrintln("Modern PDM probe " + String(useLeftSlot ? "left" : "right") +
-                      (clkInvert ? " / clk inverted" : " / normal clock") +
-                      " yielded no audio blocks");
-        return result;
-    }
-
-    result.valid = true;
-    result.rawMin = rawMin;
-    result.rawMax = rawMax;
-    result.rawPeakAbs = (uint16_t)min<uint32_t>(rawPeak, 32767U);
-    result.rawMean = (int16_t)lroundf((float)rawSum / (float)totalSamples);
-    result.rawSpan = (rawMax >= rawMin) ? (uint16_t)((int32_t)rawMax - (int32_t)rawMin) : 0;
-    result.spansZero = (rawMin < -32 && rawMax > 32);
-    simplePrintln("Modern PDM probe " + String(useLeftSlot ? "left" : "right") +
-                  (clkInvert ? " / clk inverted" : " / normal clock") +
-                  ": mean " + String((int32_t)result.rawMean) +
-                  ", span " + String((uint32_t)result.rawSpan) +
-                  ", peak " + String((uint32_t)result.rawPeakAbs) +
-                  (result.spansZero ? ", signed" : ", offset"));
-    return result;
-}
-
-static bool setupModernPdmDriver(uint16_t dmaBufLen, uint8_t dmaBufCount) {
-    uint16_t probeSamples = computeI2sReadBufferSamples();
-    if (probeSamples < 64) {
-        probeSamples = 64;
-    }
-
-    int16_t* probeBuffer = (int16_t*)malloc(probeSamples * sizeof(int16_t));
-    if (!probeBuffer) {
-        simplePrintln("Modern PDM probe could not allocate scratch buffer; using right-slot normal-clock fallback");
-        if (!setupModernPdmDriverCandidate(dmaBufLen, dmaBufCount, false, false, true)) {
-            return false;
-        }
-        i2sPdmUseLeftSlot = false;
-        i2sPdmClkInverted = false;
-        i2sPdmProbeFoundSigned = false;
-    } else {
-        PdmProbeResult best;
-        const bool slotOptions[] = {true, false};
-        const bool clockOptions[] = {false, true};
-        for (uint8_t slot = 0; slot < 2; ++slot) {
-            for (uint8_t clock = 0; clock < 2; ++clock) {
-                PdmProbeResult probe = probeModernPdmCandidate(dmaBufLen, dmaBufCount,
-                                                               slotOptions[slot],
-                                                               clockOptions[clock],
-                                                               probeBuffer,
-                                                               probeSamples);
-                if (isBetterPdmCandidate(probe, best)) {
-                    best = probe;
-                }
-            }
-        }
-        free(probeBuffer);
-
-        bool useLeftSlot = best.valid ? best.useLeftSlot : false;
-        bool clkInvert = best.valid ? best.clkInvert : false;
-        if (!best.valid) {
-            simplePrintln("Modern PDM probe did not find a clear candidate; using right-slot normal-clock fallback");
-        }
-        if (!setupModernPdmDriverCandidate(dmaBufLen, dmaBufCount, useLeftSlot, clkInvert, true)) {
-            return false;
-        }
-        i2sPdmUseLeftSlot = useLeftSlot;
-        i2sPdmClkInverted = clkInvert;
-        i2sPdmProbeFoundSigned = best.valid && best.spansZero;
-    }
-
-    i2sUsingModernPdmDriver = true;
-    i2sDriverOk = true;
-    i2sLastError = ESP_OK;
-    simplePrintln("I2S ready (modern ESP-IDF PDM RX): " + String(currentSampleRate) + "Hz, gain " +
-                  String(currentGainFactor, 1) + ", buffer " + String(currentBufferSize) +
-                  " (chunk " + String(effectiveAudioChunkSize()) + ")" +
-                  ", dma " + String(dmaBufCount) + "x" + String(dmaBufLen) +
-                  ", read " + String(computeI2sReadBufferSamples()) +
-                  ", slot " + String(i2sPdmUseLeftSlot ? "left" : "right") +
-                  (i2sPdmClkInverted ? ", clk inverted" : ", normal clock") +
-                  ", driver HPF off" +
-                  (i2sPdmProbeFoundSigned ? ", signed PCM" : ", unsigned fallback armed") +
-                  ", shiftBits " + String(i2sShiftBits));
-    return true;
-}
-
 void setup_i2s_driver() {
-    i2sDriverOk = false;
-    i2sLastError = ESP_OK;
-    i2sLikelyUnsignedPcm = false;
-    i2sUsingModernPdmDriver = false;
-    i2sPdmUseLeftSlot = false;
-    i2sPdmClkInverted = false;
-    i2sPdmProbeFoundSigned = false;
-
-    const uint16_t dma_buf_len = computeI2sDmaBufferLen();
-    const uint8_t dma_buf_count = computeI2sDmaBufferCount();
-    shutdownModernI2sDriver();
-
-    (void)setupModernPdmDriver(dma_buf_len, dma_buf_count);
+    shutdownDfrPdmDriver(); delay(20);
+    i2sDriverOk=false; i2sLastError=ESP_OK; i2sLikelyUnsignedPcm=false;
+    i2sUsingModernPdmDriver=false; i2sPdmUseLeftSlot=true;
+    i2sPdmClkInverted=false; i2sPdmProbeFoundSigned=false;
+    dfrPdmMic.setPinsPdmRx((int8_t)I2S_CLK_PIN,(int8_t)I2S_DATA_IN_PIN);
+    if (!dfrPdmMic.begin(I2S_MODE_PDM_RX,currentSampleRate,I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO)) {
+        i2sLastError=ESP_FAIL; simplePrintln("ERROR: ESP_I2S PDM RX initialization failed"); return;
+    }
+    dfrPdmMic.setTimeout(100); dfrPdmMicStarted=true; i2sDriverOk=true;
+    simplePrintln("I2S ready (DFRobot ESP_I2S): "+String(currentSampleRate)+
+      "Hz, CLK/DATA "+String(I2S_CLK_PIN)+"/"+String(I2S_DATA_IN_PIN)+
+      ", 16-bit mono, DC blocker, normalize x"+String(DFR1154_PDM_NORMALIZE_GAIN,1));
 }
 
 static bool writeAll(WiFiClient &client, const uint8_t* data, size_t len, unsigned long timeoutMs) {
@@ -2581,7 +2418,7 @@ static void sendRTPPacket(RtspSession &session, int16_t* audioData, int numSampl
         return;
     }
 
-    const int maxSamplesPerPacket = (int)effectiveAudioChunkSize();
+    const int maxSamplesPerPacket = min(512, (int)effectiveAudioChunkSize());
     int offsetSamples = 0;
     while (offsetSamples < numSamples) {
         const int packetSamples = min(maxSamplesPerPacket, numSamples - offsetSamples);
@@ -2590,7 +2427,7 @@ static void sendRTPPacket(RtspSession &session, int16_t* audioData, int numSampl
         const unsigned long blockMs = max(1UL, (unsigned long)(((uint32_t)packetSamples * 1000UL) / max((uint32_t)1, currentSampleRate)));
         // Normal ESP32 Wi-Fi/TCP backpressure can exceed a single audio block.
         // Give the socket the older proven grace window before counting a drop.
-        const unsigned long packetWindowMs = max(40UL, min(140UL, blockMs * 2UL));
+        const unsigned long packetWindowMs = max(150UL, min(500UL, blockMs * 12UL));
         uint8_t packetBuffer[4 + 12 + (1024 * sizeof(int16_t))];
 
         // RTSP interleaved header + RTP header + network-order PCM payload.
@@ -2634,6 +2471,10 @@ static void sendRTPPacket(RtspSession &session, int16_t* audioData, int numSampl
         } else {
             audioPacketsDropped++;
             session.consecutiveWriteFailures++;
+            // Capture time continues even if this packet could not be delivered.
+            // Advance sequence and timestamp so the receiver can identify the gap.
+            session.rtpSequence++;
+            session.rtpTimestamp += (uint32_t)packetSamples;
             if (session.firstWriteFailureAt == 0) {
                 session.firstWriteFailureAt = millis();
             }
@@ -2655,6 +2496,9 @@ static void sendRTPPacket(RtspSession &session, int16_t* audioData, int numSampl
 static void sendRTPPacketsToActiveSessions(int16_t* audioData, int numSamples) {
     for (uint8_t i = 0; i < MAX_RTSP_CLIENTS; ++i) {
         if (rtspSessions[i].occupied && rtspSessions[i].streaming) {
+            if ((millis() - rtspSessions[i].playStartedAt) < RTSP_POST_PLAY_GRACE_MS) {
+                continue;
+            }
             sendRTPPacket(rtspSessions[i], audioData, numSamples);
         }
     }
@@ -2762,6 +2606,9 @@ void handleRTSPCommand(RtspSession &session, const String &request) {
         session.consecutiveWriteFailures = 0;
         session.firstWriteFailureAt = 0;
         if (!hadActiveStreams) {
+            flushAudioRingBuffer();
+            audioRingDroppedBlocks = 0;
+            audioRingHighWaterBytes = 0;
             audioPacketsSent = 0;
             audioPacketsDropped = 0;
             audioBlocksSent = 0;
@@ -2985,6 +2832,10 @@ void setup() {
 
     // Note: Audio buffers now allocated by Core 1 task (not in main)
     Serial.println("Audio buffers will be allocated by Core 1 pipeline task");
+    Serial.printf("Memory: heap=%u KiB, PSRAM total=%u KiB, PSRAM free=%u KiB\n",
+                  ESP.getFreeHeap() / 1024U,
+                  ESP.getPsramSize() / 1024U,
+                  ESP.getFreePsram() / 1024U);
 
     // WiFi optimization for stable streaming
     Serial.println("Initializing WiFi...");
@@ -3059,7 +2910,7 @@ void setup() {
     }
     if (i2sDriverOk && rtspServerEnabled) {
         if (startAudioCaptureTask()) {
-            Serial.println("Dual-core audio ready (Core 1 pipeline running for live diagnostics)");
+            Serial.println("PSRAM-buffered audio ready (Core 1 capture/DSP + independent RTSP sender)");
         } else {
             Serial.println("Audio task start failed; RTSP server left online for diagnostics only");
         }
