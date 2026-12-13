@@ -120,11 +120,22 @@ static const uint32_t SUPPORTED_PDM_SAMPLE_RATES[] = {16000, 24000, 32000, 48000
 #define OVERHEAT_MAX_LIMIT_C 95
 #define OVERHEAT_LIMIT_STEP_C 5
 
-// -- Pins (DFRobot DFR1154)
-// Verified against DFRobot official example.
-#define I2S_CLK_PIN 38
-#define I2S_DATA_IN_PIN 39
-#define STATUS_LED_PIN 3
+// -- Hardware-specific microphone pins
+#ifdef MIC_ATOMS3_LITE
+
+    // M5Stack ATOM S3 Lite + Unit Mini PDM
+    #define I2S_CLK_PIN 1
+    #define I2S_DATA_IN_PIN 2
+    #define STATUS_LED_PIN 35
+
+#else
+
+    // DFRobot DFR1154
+    #define I2S_CLK_PIN 38
+    #define I2S_DATA_IN_PIN 39
+    #define STATUS_LED_PIN 3
+
+#endif
 struct CRGB {
     uint8_t r;
     uint8_t g;
