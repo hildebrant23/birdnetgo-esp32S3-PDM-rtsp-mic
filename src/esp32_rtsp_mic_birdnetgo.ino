@@ -92,7 +92,11 @@ static inline void crossCoreMemoryBarrier() {
 }
 
 // ================== SETTINGS (ESP32 RTSP Mic for BirdNET-Go) ==================
-#define FW_VERSION "5.0.0-dfr1154-esp-i2s"
+#ifdef MIC_ATOMS3_LITE
+    #define FW_VERSION "5.0.0-atoms3-pdm"
+#else
+    #define FW_VERSION "5.0.0-dfr1154-esp-i2s"
+#endif
 // Expose FW version as a global C string for WebUI/API
 const char* FW_VERSION_STR = FW_VERSION;
 static const uint16_t OTA_PORT = 3232;
